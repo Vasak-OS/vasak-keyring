@@ -3261,6 +3261,22 @@ impl PamUnlockInterface {
         self.aplicar_sin_turno(password).await
     }
 
+    /// El cuerpo de [`Unlock`](Self::unlock) tras la puerta de identidad, aparte
+    /// para poder probarlo sin un emisor. Sin una base en el disco no hay nada
+    /// que desbloquear —el diálogo ni siquiera se lanza ([`spawn_unlock_prompt`]
+    /// aborta sin base)—, así que una contraseña que llega por D-Bus sin base
+    /// sólo puede ser un proceso de la sesión fijando la maestra antes del primer
+    /// login (ver [`adopt_password`]). Se rechaza; la base se crea por el inicio
+    /// de sesión ([`aplicar_desde_el_login`]) o por Reset, nunca por este camino.
+    async fn aplicar_por_dbus(&self, password: &str) -> Result<bool, zbus::fdo::Error> {
+        if !base_exists().await {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "no hay un llavero que desbloquear".to_string(),
+            ));
+        }
+        self.aplicar(password).await
+    }
+
     /// [`Self::aplicar`] sin tomar el turno, para quien ya lo tiene.
     async fn aplicar_sin_turno(&self, password: &str) -> Result<bool, zbus::fdo::Error> {
         // Refused rather than answered `false`: the caller is being told to stop
@@ -3701,7 +3717,7 @@ impl PamUnlockInterface {
                 ));
             }
         }
-        self.aplicar(password).await
+        self.aplicar_por_dbus(password).await
     }
 
     /// Aparta la base que no abre y empieza una vacía con la contraseña del
@@ -8456,6 +8472,47 @@ pub(crate) mod tests {
     }
 
     // ── La revisión de seguridad del cambio ──
+
+    /// Un proceso de la sesión (un AppImage confinado al que AppArmor le niega el
+    /// archivo pero no el bus) no puede fijar la maestra por D-Bus antes del
+    /// primer inicio de sesión: sin base, `Unlock` se rechaza y no adopta nada.
+    #[tokio::test]
+    async fn el_desbloqueo_por_dbus_sin_base_no_adopta_la_contrasena_del_intruso() {
+        let _sesion = estado_de_la_sesion().lock().await;
+        let _estado = EstadoDelLogin::limpio();
+        let (desbloqueo, _estado, _demonio, _cliente) = desbloqueo().await;
+
+        let resultado = desbloqueo.aplicar_por_dbus("la-del-intruso").await;
+
+        assert!(
+            matches!(resultado, Err(zbus::fdo::Error::AccessDenied(_))),
+            "sin base el desbloqueo por D-Bus tiene que negarse, no: {resultado:?}"
+        );
+        assert!(
+            !base_de_las_pruebas().exists(),
+            "no se puede haber creado una base con la contraseña del intruso"
+        );
+        assert_eq!(
+            maestra_en_memoria(),
+            None,
+            "no quedó fijada ninguna maestra"
+        );
+    }
+
+    /// El contraste: el guard sólo corta el caso sin base; con base, el
+    /// desbloqueo por D-Bus abre con la contraseña correcta.
+    #[tokio::test]
+    async fn el_desbloqueo_por_dbus_con_base_abre_con_la_contrasena_correcta() {
+        let _sesion = estado_de_la_sesion().lock().await;
+        let _estado = EstadoDelLogin::limpio();
+        base_cifrada_con("la-vieja").await;
+        let (desbloqueo, _estado, _demonio, _cliente) = desbloqueo().await;
+
+        assert!(!desbloqueo.aplicar_por_dbus("la-del-intruso").await.unwrap());
+        assert_eq!(maestra_en_memoria(), None);
+        assert!(desbloqueo.aplicar_por_dbus("la-vieja").await.unwrap());
+        assert_eq!(maestra_en_memoria().as_deref(), Some("la-vieja"));
+    }
 
     /// H1: una entrega por el socket que no viene de root la puede hacer
     /// cualquier proceso de la sesión. Si su rechazo se anotara, el próximo

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
@@ -3068,26 +3068,50 @@ impl PromptInterface {
     /// open a window. The systemd user manager does have it, put there by
     /// `uwsm finalize` when the session came up.
     async fn ask() -> bool {
-        let via_systemd = tokio::process::Command::new("systemd-run")
-            .args([
-                "--user",
-                "--wait",
-                "--collect",
-                "--quiet",
-                "--pipe",
-                PROMPTER,
-            ])
-            .status()
-            .await;
+        let nonce = nuevo_nonce_de_prompt();
+        let resultado = Self::lanzar(&nonce).await;
+        // El nonce muere con el diálogo: de acá en más, un `execve` al binario
+        // del diálogo ya no sirve para pasar la puerta de `Unlock`/`Reset`.
+        olvidar_nonce_de_prompt(&nonce);
+        resultado
+    }
 
-        match via_systemd {
-            Ok(status) => status.success(),
-            Err(_) => tokio::process::Command::new(PROMPTER)
-                .status()
+    /// Lanza el diálogo pasándole `nonce` por stdin y espera a que termine.
+    async fn lanzar(nonce: &str) -> bool {
+        let mut systemd = tokio::process::Command::new("systemd-run");
+        systemd.args([
+            "--user",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--pipe",
+            PROMPTER,
+        ]);
+        match Self::correr_con_nonce(systemd, nonce).await {
+            Some(exito) => exito,
+            // `systemd-run` no está o no arrancó: se intenta el binario directo.
+            None => Self::correr_con_nonce(tokio::process::Command::new(PROMPTER), nonce)
                 .await
-                .map(|status| status.success())
                 .unwrap_or(false),
         }
+    }
+
+    /// Arranca `cmd`, le pasa `nonce` por stdin y espera. `None` si ni siquiera
+    /// se pudo arrancar; `Some(exito)` con lo que contestó el diálogo si corrió.
+    ///
+    /// El nonce va por stdin —y nunca por argumento ni variable de entorno—
+    /// porque mismo-uid lee el `cmdline` y el `environ` de otro proceso, pero no
+    /// su stdin. El `--pipe` de `systemd-run` reenvía este stdin al diálogo.
+    async fn correr_con_nonce(mut cmd: tokio::process::Command, nonce: &str) -> Option<bool> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut hijo = cmd.stdin(std::process::Stdio::piped()).spawn().ok()?;
+        if let Some(mut entrada) = hijo.stdin.take() {
+            // Una línea y se cierra (el `entrada` se dropea al salir del bloque):
+            // el diálogo lee el nonce y no espera más.
+            let _ = entrada.write_all(format!("{nonce}\n").as_bytes()).await;
+        }
+        Some(hijo.wait().await.map(|s| s.success()).unwrap_or(false))
     }
 }
 
@@ -3535,6 +3559,66 @@ fn is_the_prompter(ejecutable: &str) -> bool {
     ejecutable == PROMPTER
 }
 
+/// Los nonces de lanzamiento del diálogo que ahora mismo son válidos.
+///
+/// `is_the_prompter` lee `/proc/<pid>/exe` del emisor **después** de recibir el
+/// mensaje, así que es TOCTOU: un proceso de la sesión manda `Unlock`/`Reset`,
+/// limpia `FD_CLOEXEC` del socket del bus y hace `execve` al binario del
+/// diálogo manteniendo pid y conexión; si la lectura del `exe` cae tras el
+/// `execve`, pasa la puerta. Este nonce cierra el residual: el demonio genera un
+/// secreto fresco por cada lanzamiento del diálogo y se lo pasa **por stdin**
+/// (ver [`PromptInterface::ask`]); `Unlock`/`Reset` lo exigen además de la
+/// puerta de identidad. Un proceso que hace `execve` al binario del diálogo
+/// hereda su pid pero no el nonce, que nunca tocó un argumento ni el entorno
+/// —donde mismo-uid lee `/proc/<pid>/cmdline` y `/proc/<pid>/environ`—.
+///
+/// Es un conjunto y no un `Option` porque puede haber más de un diálogo vivo a
+/// la vez (dos clientes del Secret Service que piden desbloqueo). Cada
+/// lanzamiento mete el suyo antes de arrancar el proceso y lo saca cuando el
+/// proceso termina ([`PromptInterface::ask`]): el nonce vale **mientras el
+/// diálogo vive**, así puede reintentar la contraseña varias veces sin que el
+/// demonio lo relance.
+fn prompt_nonces() -> &'static StdMutex<HashSet<String>> {
+    static NONCES: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    NONCES.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Genera un nonce de lanzamiento fresco y lo registra como válido.
+fn nuevo_nonce_de_prompt() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let nonce = hex::encode(bytes);
+    if let Ok(mut set) = prompt_nonces().lock() {
+        set.insert(nonce.clone());
+    }
+    nonce
+}
+
+/// Deja de aceptar `nonce`: el diálogo que lo tenía ya terminó.
+fn olvidar_nonce_de_prompt(nonce: &str) {
+    if let Ok(mut set) = prompt_nonces().lock() {
+        set.remove(nonce);
+    }
+}
+
+/// Si `nonce` lo registró un lanzamiento del diálogo que todavía no terminó. Un
+/// nonce vacío —el emisor no mandó ninguno— nunca está en el conjunto.
+fn nonce_de_prompt_valido(nonce: &str) -> bool {
+    prompt_nonces()
+        .lock()
+        .map(|set| set.contains(nonce))
+        .unwrap_or(false)
+}
+
+/// Si una llamada a `Unlock`/`Reset` pasa las **dos** puertas: el emisor es el
+/// diálogo del llavero ([`is_the_prompter`]) y trae un nonce de lanzamiento vivo
+/// ([`nonce_de_prompt_valido`]). La segunda es la que cierra el TOCTOU de la
+/// primera; se exigen las dos.
+fn prompt_autorizado(ejecutable: &str, nonce: &str) -> bool {
+    is_the_prompter(ejecutable) && nonce_de_prompt_valido(nonce)
+}
+
 /// Si hay una base en el disco. Un error al mirar cuenta como que sí: lo que se
 /// decide con esto es si hay algo que no abrió.
 async fn base_exists() -> bool {
@@ -3693,18 +3777,24 @@ impl PamUnlockInterface {
     /// misma amenaza que `par_autorizado` cierra en el socket de desbloqueo, que
     /// por eso rechaza al propio usuario; este es el otro camino, y va con la
     /// misma puerta.
+    ///
+    /// Esa puerta es doble ([`prompt_autorizado`]): el ejecutable detrás del pid
+    /// y el nonce que el demonio le pasó al diálogo por stdin al lanzarlo. El
+    /// nonce cierra el TOCTOU de [`is_the_prompter`] —un `execve` al binario del
+    /// diálogo hereda su pid pero no el nonce—.
     async fn unlock(
         &mut self,
         password: &str,
+        nonce: &str,
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         match ejecutable_del_emisor(conn, &cabecera).await {
-            Ok(ejecutable) if is_the_prompter(&ejecutable) => {}
+            Ok(ejecutable) if prompt_autorizado(&ejecutable, nonce) => {}
             Ok(ejecutable) => {
                 eprintln!(
                     "vasak-keyring: se rechaza Unlock de {ejecutable}: sólo lo puede pedir el \
-                     diálogo del llavero"
+                     diálogo del llavero con el nonce de su lanzamiento"
                 );
                 return Err(zbus::fdo::Error::AccessDenied(
                     "sólo el diálogo del llavero puede desbloquearlo".to_string(),
@@ -3724,19 +3814,21 @@ impl PamUnlockInterface {
     /// inicio de sesión. Devuelve dónde quedó la apartada. Ver
     /// [`PamUnlockInterface::apartar_y_empezar`].
     ///
-    /// Sólo lo acepta el diálogo del llavero ([`is_the_prompter`]): es quien le
-    /// pidió confirmación a la persona.
+    /// Sólo lo acepta el diálogo del llavero ([`prompt_autorizado`]: su ejecutable
+    /// y el nonce de lanzamiento que el demonio le pasó por stdin): es quien le
+    /// pidió confirmación a la persona, y el nonce cierra el TOCTOU de identidad.
     async fn reset(
         &mut self,
+        nonce: &str,
         #[zbus(connection)] conn: &Connection,
         #[zbus(header)] cabecera: zbus::message::Header<'_>,
     ) -> Result<String, zbus::fdo::Error> {
         match ejecutable_del_emisor(conn, &cabecera).await {
-            Ok(ejecutable) if is_the_prompter(&ejecutable) => {}
+            Ok(ejecutable) if prompt_autorizado(&ejecutable, nonce) => {}
             Ok(ejecutable) => {
                 eprintln!(
                     "vasak-keyring: se rechaza Reset de {ejecutable}: sólo lo puede pedir el \
-                     diálogo del llavero"
+                     diálogo del llavero con el nonce de su lanzamiento"
                 );
                 return Err(zbus::fdo::Error::AccessDenied(
                     "sólo el diálogo del llavero puede apartarlo".to_string(),
@@ -8624,6 +8716,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// #72: la identidad sola no alcanza. Un emisor que SÍ es el diálogo pero no
+    /// trae un nonce de lanzamiento vivo (el que se cuela por `execve`) se rechaza.
+    #[test]
+    fn la_puerta_del_dialogo_exige_un_nonce_de_lanzamiento_vivo() {
+        const PROMPTER: &str = "/usr/bin/vasak-keyring-prompt";
+        let nonce = nuevo_nonce_de_prompt();
+        assert!(nonce_de_prompt_valido(&nonce));
+        assert!(prompt_autorizado(PROMPTER, &nonce));
+        // La identidad sigue contando: con un nonce vivo, otro ejecutable no pasa.
+        assert!(!prompt_autorizado("/usr/bin/otra-cosa", &nonce));
+
+        olvidar_nonce_de_prompt(&nonce);
+        assert!(!nonce_de_prompt_valido(&nonce));
+        assert!(!prompt_autorizado(PROMPTER, &nonce));
+
+        // Sin nonce o con uno inventado, aunque el ejecutable sea el diálogo.
+        assert!(!prompt_autorizado(PROMPTER, ""));
+        assert!(!prompt_autorizado(PROMPTER, "nonce-que-no-existe"));
+    }
+
+    /// #72: el nonce llega al diálogo por stdin, tal cual, y el status del hijo
+    /// se propaga; si el binario no existe no arranca y se devuelve `None`.
+    #[tokio::test]
+    async fn el_nonce_viaja_por_stdin_al_dialogo() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            println!("sin /bin/sh: se salta la prueba del nonce por stdin");
+            return;
+        }
+        let compara = |esperado: &str| {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("IFS= read -r got; [ \"$got\" = \"{esperado}\" ]"));
+            cmd
+        };
+        assert_eq!(
+            PromptInterface::correr_con_nonce(compara("el-nonce"), "el-nonce").await,
+            Some(true),
+            "el hijo debe leer el nonce exacto por stdin"
+        );
+        assert_eq!(
+            PromptInterface::correr_con_nonce(compara("otro"), "el-nonce").await,
+            Some(false),
+            "un status de fallo se propaga"
+        );
+        let inexistente = tokio::process::Command::new("/no/existe/binario");
+        assert_eq!(
+            PromptInterface::correr_con_nonce(inexistente, "el-nonce").await,
+            None
+        );
+    }
+
+    /// Cada lanzamiento recibe un nonce distinto: uno viejo no vale por otro.
+    #[test]
+    fn cada_lanzamiento_del_dialogo_recibe_un_nonce_distinto() {
+        let a = nuevo_nonce_de_prompt();
+        let b = nuevo_nonce_de_prompt();
+        assert_ne!(a, b);
+        olvidar_nonce_de_prompt(&a);
+        assert!(!nonce_de_prompt_valido(&a));
+        assert!(nonce_de_prompt_valido(&b));
+        olvidar_nonce_de_prompt(&b);
+    }
+
     /// M1, por el bus: un `Reset` de otro programa —acá, el binario de las
     /// pruebas— se rechaza con `AccessDenied` aunque se den las condiciones para
     /// apartar, y la base no se toca.
@@ -8660,7 +8815,7 @@ pub(crate) mod tests {
             IFACE_DEL_DESBLOQUEO,
             "Reset",
             Some(":1.42"),
-            &(),
+            &("nonce-de-prueba",),
         );
         let serial = peticion.header().primary().serial_num();
         let mut salientes = zbus::MessageStream::from(&cliente);
@@ -8714,7 +8869,7 @@ pub(crate) mod tests {
             IFACE_DEL_DESBLOQUEO,
             "Unlock",
             Some(":1.42"),
-            &("la-del-atacante",),
+            &("la-del-atacante", "nonce-de-prueba"),
         );
         let serial = peticion.header().primary().serial_num();
         let mut salientes = zbus::MessageStream::from(&cliente);
@@ -8758,7 +8913,7 @@ pub(crate) mod tests {
             IFACE_DEL_DESBLOQUEO,
             "Unlock",
             Some(":1.42"),
-            &("la-del-atacante",),
+            &("la-del-atacante", "nonce-de-prueba"),
         );
         let serial = peticion.header().primary().serial_num();
         let mut salientes = zbus::MessageStream::from(&cliente);

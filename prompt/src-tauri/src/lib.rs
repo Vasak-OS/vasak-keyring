@@ -33,13 +33,35 @@ const RESET_METHOD: &str = "Reset";
 const LOGIN_REJECTED_PROPERTY: &str = "LoginPasswordRejected";
 const MISMATCHED_MACHINE_ID_PROPERTY: &str = "MismatchedMachineId";
 
+/// El nonce de lanzamiento que el demonio escribió en stdin al arrancar este
+/// diálogo. `Unlock`/`Reset` lo reenvían para probarle al demonio que son el
+/// proceso que él lanzó y no otro que hizo `execve` a este binario para pasar su
+/// puerta de identidad (TOCTOU de `is_the_prompter`, vasak-keyring#72).
+struct LaunchNonce(String);
+
+/// Lee el nonce de lanzamiento de la primera línea de stdin, adonde el demonio
+/// lo escribe al lanzar el diálogo (nunca por argumento ni variable de entorno:
+/// mismo-uid los lee). Si no llega nada —el diálogo se corrió a mano, sin
+/// demonio— queda vacío, y un nonce vacío el demonio lo rechaza, que es lo
+/// correcto fuera de su flujo.
+fn leer_nonce_de_lanzamiento() -> String {
+    use std::io::BufRead;
+    let mut linea = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut linea);
+    linea.trim_end_matches(['\r', '\n']).to_string()
+}
+
 /// Hands the password to the daemon.
 ///
 /// `Ok(false)` is a real answer — that password does not open the database —
 /// and only `Err` means nobody replied. The dialog tells those two apart
 /// because they call for different things: retyping, or giving up.
 #[tauri::command]
-async fn unlock(password: String) -> Result<bool, String> {
+async fn unlock(password: String, nonce: tauri::State<'_, LaunchNonce>) -> Result<bool, String> {
+    // El nonce de lanzamiento que el demonio pasó por stdin; `Unlock`/`Reset` lo
+    // exigen para cerrar el TOCTOU de la puerta de identidad del demonio.
+    let nonce = nonce.0.clone();
+
     // Se manda la maestra derivada y no la contraseña escrita, igual que hace el
     // módulo de PAM: los dos caminos tienen que derivar idéntico o la base que
     // crea uno no la abre el otro. Ver el crate `vasak-keyring-derivacion`.
@@ -53,7 +75,7 @@ async fn unlock(password: String) -> Result<bool, String> {
         .await
         .map_err(|error| format!("{error}"))?;
 
-    if enviar_maestra(&connection, &maestra).await? {
+    if enviar_maestra(&connection, &maestra, &nonce).await? {
         return Ok(true);
     }
 
@@ -71,20 +93,24 @@ async fn unlock(password: String) -> Result<bool, String> {
         &password,
         &vasak_keyring_derivacion::sal_desde(&viejo),
     )?;
-    enviar_maestra(&connection, &maestra_vieja).await
+    enviar_maestra(&connection, &maestra_vieja, &nonce).await
 }
 
 /// Entrega una maestra derivada por el método `Unlock` del demonio y devuelve si
 /// abrió la base. Un error de D-Bus con mensaje se propaga tal cual: el demonio
 /// lo escribe para que se lea (p. ej. cuánto falta tras tres intentos).
-async fn enviar_maestra(connection: &zbus::Connection, maestra: &str) -> Result<bool, String> {
+async fn enviar_maestra(
+    connection: &zbus::Connection,
+    maestra: &str,
+    nonce: &str,
+) -> Result<bool, String> {
     let reply = connection
         .call_method(
             Some(KEYRING_SERVICE),
             KEYRING_PATH,
             Some(KEYRING_INTERFACE),
             UNLOCK_METHOD,
-            &(maestra,),
+            &(maestra, nonce),
         )
         .await
         .map_err(|error| match error {
@@ -142,7 +168,8 @@ async fn login_password_rejected() -> bool {
 /// inicio de sesión. No manda ninguna contraseña: el demonio usa la que le
 /// entregó el inicio de sesión. Devuelve dónde quedó el apartado.
 #[tauri::command]
-async fn reset() -> Result<String, String> {
+async fn reset(nonce: tauri::State<'_, LaunchNonce>) -> Result<String, String> {
+    let nonce = nonce.0.clone();
     let connection = zbus::Connection::session()
         .await
         .map_err(|error| format!("{error}"))?;
@@ -153,7 +180,7 @@ async fn reset() -> Result<String, String> {
             KEYRING_PATH,
             Some(KEYRING_INTERFACE),
             RESET_METHOD,
-            &(),
+            &(nonce.as_str(),),
         )
         .await
         .map_err(|error| match error {
@@ -175,9 +202,13 @@ fn finish(app: tauri::AppHandle, unlocked: bool) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Antes de que Tauri tome el proceso: el demonio escribió el nonce en stdin
+    // y hay que leerlo mientras el descriptor sigue siendo el de la tubería.
+    let nonce = leer_nonce_de_lanzamiento();
     tauri::Builder::default()
         .plugin(tauri_plugin_config_manager::init())
         .plugin(tauri_plugin_vicons::init())
+        .manage(LaunchNonce(nonce))
         .invoke_handler(tauri::generate_handler![
             unlock,
             finish,

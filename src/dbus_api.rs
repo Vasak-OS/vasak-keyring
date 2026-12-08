@@ -3667,7 +3667,40 @@ fn set_aside(path: &std::path::Path, seconds: u64) -> Result<std::path::PathBuf,
 #[interface(name = "org.vasak.Keyring")]
 impl PamUnlockInterface {
     /// El desbloqueo por D-Bus, que usa el diálogo gráfico.
-    async fn unlock(&mut self, password: &str) -> Result<bool, zbus::fdo::Error> {
+    ///
+    /// Sólo lo acepta el diálogo del llavero ([`is_the_prompter`]), igual que
+    /// [`Reset`](Self::reset): con una base todavía sin crear, la contraseña que
+    /// llega es la maestra de la base que se va a crear (ver [`adopt_password`]),
+    /// así que cualquier proceso de la sesión —un AppImage confinado incluido, al
+    /// que AppArmor le niega la base pero no el bus— podría fijarla antes que el
+    /// diálogo y dejar el llavero cifrado con una contraseña que conoce. Es la
+    /// misma amenaza que `par_autorizado` cierra en el socket de desbloqueo, que
+    /// por eso rechaza al propio usuario; este es el otro camino, y va con la
+    /// misma puerta.
+    async fn unlock(
+        &mut self,
+        password: &str,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] cabecera: zbus::message::Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        match ejecutable_del_emisor(conn, &cabecera).await {
+            Ok(ejecutable) if is_the_prompter(&ejecutable) => {}
+            Ok(ejecutable) => {
+                eprintln!(
+                    "vasak-keyring: se rechaza Unlock de {ejecutable}: sólo lo puede pedir el \
+                     diálogo del llavero"
+                );
+                return Err(zbus::fdo::Error::AccessDenied(
+                    "sólo el diálogo del llavero puede desbloquearlo".to_string(),
+                ));
+            }
+            Err(motivo) => {
+                eprintln!("vasak-keyring: se rechaza Unlock: {motivo}");
+                return Err(zbus::fdo::Error::AccessDenied(
+                    "no se pudo identificar a quien pidió desbloquear el llavero".to_string(),
+                ));
+            }
+        }
         self.aplicar(password).await
     }
 
@@ -8594,6 +8627,99 @@ pub(crate) mod tests {
         assert!(
             rejected_login().is_some(),
             "y la marca sigue para el diálogo"
+        );
+    }
+
+    /// Por el bus: un `Unlock` de otro programa —acá, el binario de las
+    /// pruebas— se rechaza con `AccessDenied` aunque todavía no haya base, que es
+    /// cuando la contraseña que llega se adoptaría como la maestra de la nueva. El
+    /// llavero queda cerrado y no se crea nada.
+    #[tokio::test]
+    async fn un_unlock_que_no_viene_del_dialogo_se_rechaza_y_no_adopta_maestra() {
+        let _sesion = estado_de_la_sesion().lock().await;
+        let _estado = EstadoDelLogin::limpio();
+        assert!(!base_de_las_pruebas().exists(), "máquina nueva: sin base");
+        let (desbloqueo, _estado, demonio, cliente) = desbloqueo().await;
+        demonio
+            .object_server()
+            .at(RUTA_DEL_DESBLOQUEO, desbloqueo)
+            .await
+            .expect("no se pudo publicar el desbloqueo");
+        test_bus::publicar(
+            &cliente,
+            BusFalso::nuevo(Some(":1.42"), Some(std::process::id())),
+        )
+        .await;
+        test_bus::calentar(&demonio).await;
+
+        let peticion = test_bus::armar(
+            RUTA_DEL_DESBLOQUEO,
+            IFACE_DEL_DESBLOQUEO,
+            "Unlock",
+            Some(":1.42"),
+            &("la-del-atacante",),
+        );
+        let serial = peticion.header().primary().serial_num();
+        let mut salientes = zbus::MessageStream::from(&cliente);
+        cliente
+            .send(&peticion)
+            .await
+            .expect("no se pudo mandar Unlock");
+        let error = como_resultado(test_bus::primera_respuesta(&mut salientes, serial).await)
+            .expect_err("un Unlock que no viene del diálogo no se acepta");
+
+        assert_eq!(
+            nombre_del_error(&error),
+            "org.freedesktop.DBus.Error.AccessDenied"
+        );
+        assert_eq!(maestra_en_memoria(), None, "no se adoptó ninguna maestra");
+        assert!(
+            !base_de_las_pruebas().exists(),
+            "no se creó la base con la contraseña del atacante"
+        );
+    }
+
+    /// Por el bus: si el bus no da el pid de quien llama no se sabe quién es, y
+    /// para la puerta eso es un no: `AccessDenied`, sin adoptar maestra ni crear la
+    /// base aunque todavía no exista.
+    #[tokio::test]
+    async fn un_unlock_sin_pid_del_bus_se_rechaza_y_no_adopta_maestra() {
+        let _sesion = estado_de_la_sesion().lock().await;
+        let _estado = EstadoDelLogin::limpio();
+        assert!(!base_de_las_pruebas().exists(), "máquina nueva: sin base");
+        let (desbloqueo, _estado, demonio, cliente) = desbloqueo().await;
+        demonio
+            .object_server()
+            .at(RUTA_DEL_DESBLOQUEO, desbloqueo)
+            .await
+            .expect("no se pudo publicar el desbloqueo");
+        test_bus::publicar(&cliente, BusFalso::nuevo(Some(":1.42"), None)).await;
+        test_bus::calentar(&demonio).await;
+
+        let peticion = test_bus::armar(
+            RUTA_DEL_DESBLOQUEO,
+            IFACE_DEL_DESBLOQUEO,
+            "Unlock",
+            Some(":1.42"),
+            &("la-del-atacante",),
+        );
+        let serial = peticion.header().primary().serial_num();
+        let mut salientes = zbus::MessageStream::from(&cliente);
+        cliente
+            .send(&peticion)
+            .await
+            .expect("no se pudo mandar Unlock");
+        let error = como_resultado(test_bus::primera_respuesta(&mut salientes, serial).await)
+            .expect_err("un Unlock de alguien sin pid no se acepta");
+
+        assert_eq!(
+            nombre_del_error(&error),
+            "org.freedesktop.DBus.Error.AccessDenied"
+        );
+        assert_eq!(maestra_en_memoria(), None, "no se adoptó ninguna maestra");
+        assert!(
+            !base_de_las_pruebas().exists(),
+            "no se creó la base con la contraseña del atacante"
         );
     }
 

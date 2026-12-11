@@ -21,8 +21,9 @@
 
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const RUTA_CANDADO = process.env.CANDADO_TAURI_RUTA ?? new URL('../../Cargo.lock', import.meta.url).pathname;
+const RUTA_CANDADO = process.env.CANDADO_TAURI_RUTA ?? fileURLToPath(new URL('../../Cargo.lock', import.meta.url));
 const MINOR_MINIMA = 12;
 
 const manifiesto = (await Bun.file(new URL('../package.json', import.meta.url)).json()) as {

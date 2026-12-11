@@ -75,9 +75,10 @@ const NOMBRE_DEL_PORTAL: &str = "org.freedesktop.portal.Desktop";
 
 /// El ejecutable del portal, la otra condición de [`deja_pasar`].
 ///
-/// La ruta está en `/usr/lib`, donde escribir requiere root, así que ningún
-/// programa del usuario puede hacerse pasar por él, y `/proc/<pid>/exe` lo da
-/// el núcleo, no quien llama.
+/// La ruta está en `/usr/lib`, donde escribir requiere root, y `/proc/<pid>/exe`
+/// lo da el núcleo, no quien llama. Aun así, este factor es defensa en
+/// profundidad y no la garantía: un proceso del mismo usuario puede falsificarlo
+/// (ver [`es_el_ejecutable`]). Lo que ata es la propiedad del nombre del bus.
 ///
 /// Para poder leerlo, la unidad no puede tener un namespace de usuario propio:
 /// cualquiera de `PrivateTmp`, `ProtectSystem`, `PrivateDevices`,
@@ -95,10 +96,44 @@ pub fn es_el_portal(ejecutable: Option<&str>) -> bool {
     es_el_ejecutable(ejecutable, EJECUTABLE_DEL_PORTAL)
 }
 
-/// Si `ejecutable` es exactamente `esperado`. Igualdad y no `starts_with`: un
-/// `/usr/lib/xdg-desktop-portal-falso` no es el portal.
+/// El sufijo que el núcleo le agrega a `/proc/<pid>/exe` cuando el binario que
+/// el proceso ejecuta fue reemplazado en disco sin reiniciar el proceso: una
+/// actualización en caliente —`pacman -Syu` sin cerrar la sesión— deja al
+/// xdg-desktop-portal que sigue corriendo con su inodo sin nombre, y el núcleo
+/// lo refleja así. El proceso es el mismo y su ejecutable el mismo; sólo el
+/// inodo quedó sin enlace.
+///
+/// Sin contemplarlo, la igualdad exacta rechaza al portal **de verdad** desde
+/// que se actualiza hasta que reinicia, y toda aplicación que pida su secreto
+/// por el portal —Chrome entre ellas— se queda sin clave y pierde lo que había
+/// cifrado con la anterior. Se vio en el diario tal cual: «tiene el nombre del
+/// portal pero su ejecutable es /usr/lib/xdg-desktop-portal (deleted) y no
+/// /usr/lib/xdg-desktop-portal».
+const SUFIJO_BORRADO: &str = " (deleted)";
+
+/// Si `ejecutable` es el del portal.
+///
+/// Igualdad y no `starts_with`: un `/usr/lib/xdg-desktop-portal-falso` no es el
+/// portal. Pero el núcleo puede entregarlo con [`SUFIJO_BORRADO`] cuando el
+/// binario se actualizó en caliente, así que vale también esa forma —y sólo esa,
+/// sumada exacta—: `…-falso (deleted)` sigue afuera.
+///
+/// Esto **no** debilita la puerta, pero no porque el ejecutable sea
+/// infalsificable: no lo es. Un proceso del mismo usuario puede `fexecve` el
+/// inodo del portal una vez desenlazado —es world-executable— y recuperar
+/// control con `LD_PRELOAD`, y su `/proc/<pid>/exe` se lee con este mismo
+/// sufijo; igual que ya podía `execve` la ruta plana. El factor ejecutable es
+/// defensa en profundidad, falsificable localmente. **La garantía que ata es la
+/// propiedad del nombre del bus** ([`es_del_portal`], ANDeada en [`deja_pasar`]):
+/// no la saques pensando que el ejecutable alcanza. Y acá juega a favor: la
+/// forma ` (deleted)` sólo existe mientras el inodo desenlazado sigue corriendo
+/// —es decir, mientras el portal **de verdad** sigue vivo y por tanto tiene
+/// tomado el nombre—, así que en esa ventana un impostor no puede ser su dueño.
 fn es_el_ejecutable(ejecutable: Option<&str>, esperado: &str) -> bool {
-    ejecutable == Some(esperado)
+    let Some(ejecutable) = ejecutable else {
+        return false;
+    };
+    ejecutable == esperado || ejecutable == format!("{esperado}{SUFIJO_BORRADO}")
 }
 
 /// Si la conexión que llama es la del portal.
@@ -705,6 +740,52 @@ mod tests {
             esperado
         ));
         assert!(!deja_pasar(impostor, None, None, esperado));
+    }
+
+    /// El caso del bug: el portal se actualizó en caliente y el núcleo entrega su
+    /// ejecutable como `/usr/lib/xdg-desktop-portal (deleted)`. Sigue siendo el
+    /// portal de verdad y tiene que pasar, o Chrome pierde su clave maestra.
+    #[test]
+    fn el_portal_actualizado_en_caliente_sigue_siendo_el_portal() {
+        let borrado = "/usr/lib/xdg-desktop-portal (deleted)";
+        let portal = ":1.42";
+
+        assert!(es_el_portal(Some(borrado)));
+        assert!(deja_pasar(
+            portal,
+            Some(portal),
+            Some(borrado),
+            EJECUTABLE_DEL_PORTAL
+        ));
+    }
+
+    /// El sufijo no afloja la igualdad: un impostor con `(deleted)` sigue afuera.
+    /// Es lo que falla si el chequeo pasa a `ends_with` o `contains`.
+    #[test]
+    fn un_impostor_con_el_sufijo_borrado_no_es_el_portal() {
+        for impostor in [
+            "/usr/lib/xdg-desktop-portal-falso (deleted)",
+            "/tmp/xdg-desktop-portal (deleted)",
+            "/usr/lib/xdg-desktop-portal-gtk (deleted)",
+        ] {
+            assert!(
+                !es_el_portal(Some(impostor)),
+                "{impostor:?} no es el portal"
+            );
+        }
+    }
+
+    /// Sólo vale exactamente ` (deleted)`: ni espacio de más ni de menos.
+    #[test]
+    fn un_sufijo_que_no_es_exactamente_borrado_no_cuenta() {
+        for raro in [
+            "/usr/lib/xdg-desktop-portal (deleted) ",
+            "/usr/lib/xdg-desktop-portal(deleted)",
+            "/usr/lib/xdg-desktop-portal  (deleted)",
+            "/usr/lib/xdg-desktop-portal (deleted) (deleted)",
+        ] {
+            assert!(!es_el_portal(Some(raro)), "{raro:?} no es el portal");
+        }
     }
 
     // ── La puerta, con un bus de verdad detrás ────────────────────────

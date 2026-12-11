@@ -125,10 +125,10 @@ const SUFIJO_BORRADO: &str = " (deleted)";
 /// sufijo; igual que ya podía `execve` la ruta plana. El factor ejecutable es
 /// defensa en profundidad, falsificable localmente. **La garantía que ata es la
 /// propiedad del nombre del bus** ([`es_del_portal`], ANDeada en [`deja_pasar`]):
-/// no la saques pensando que el ejecutable alcanza. Y acá juega a favor: la
-/// forma ` (deleted)` sólo existe mientras el inodo desenlazado sigue corriendo
-/// —es decir, mientras el portal **de verdad** sigue vivo y por tanto tiene
-/// tomado el nombre—, así que en esa ventana un impostor no puede ser su dueño.
+/// no la saques pensando que el ejecutable alcanza. El sufijo tampoco prueba que
+/// el portal de verdad siga vivo: un fd abierto mantiene el inodo desenlazado
+/// ejecutable aun después de que el portal salga, así que esta forma puede
+/// aparecer sin él. Por eso sólo el nombre ata.
 fn es_el_ejecutable(ejecutable: Option<&str>, esperado: &str) -> bool {
     let Some(ejecutable) = ejecutable else {
         return false;

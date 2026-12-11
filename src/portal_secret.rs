@@ -42,6 +42,26 @@
 //!    sobre `org.freedesktop.secrets` alcanzaría para hablar con este backend: el
 //!    proxy de D-Bus filtra por nombre, y todos los nombres de una conexión
 //!    comparten el mismo nombre único.
+//!
+//! # El límite a mismo-uid
+//!
+//! Las dos condiciones de [`deja_pasar`] identifican al portal como el resto de
+//! VasakOS identifica a quien pide: por el ejecutable detrás del pid. Contra un
+//! proceso del **mismo usuario** —el adversario del THREAT-MODEL— eso no es
+//! robusto, y una tercera condición por la unidad de systemd tampoco lo haría:
+//! el atacante controla las tres. Puede `exec` el binario real del portal
+//! —world-executable— con `LD_PRELOAD` y presentar el ejecutable esperado; puede
+//! tomar `org.freedesktop.portal.Desktop` si el portal está caído; y puede
+//! sobrescribir `xdg-desktop-portal.service` en `~/.config/systemd/user`, que
+//! tiene precedencia sobre `/usr/lib`. Ninguna comprobación por pid cierra esto.
+//!
+//! Lo que lo contiene es AppArmor, que es lo único que de verdad bloquea en el
+//! modelo: el perfil `vasak-keyring` le niega a los AppImage —el adversario
+//! común— el socket del llavero, así que ni llegan a este backend. El residuo es
+//! un proceso no-AppImage que la persona corrió a mano. El fix robusto —el portal
+//! bajo un perfil de AppArmor propio y verificar su etiqueta por `SO_PEERSEC`, lo
+//! único que un proceso del mismo usuario no puede falsificar— va aparte:
+//! Vasak-OS/vasak-keyring#78.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -118,17 +138,12 @@ const SUFIJO_BORRADO: &str = " (deleted)";
 /// binario se actualizó en caliente, así que vale también esa forma —y sólo esa,
 /// sumada exacta—: `…-falso (deleted)` sigue afuera.
 ///
-/// Esto **no** debilita la puerta, pero no porque el ejecutable sea
-/// infalsificable: no lo es. Un proceso del mismo usuario puede `fexecve` el
-/// inodo del portal una vez desenlazado —es world-executable— y recuperar
-/// control con `LD_PRELOAD`, y su `/proc/<pid>/exe` se lee con este mismo
-/// sufijo; igual que ya podía `execve` la ruta plana. El factor ejecutable es
-/// defensa en profundidad, falsificable localmente. **La garantía que ata es la
-/// propiedad del nombre del bus** ([`es_del_portal`], ANDeada en [`deja_pasar`]):
-/// no la saques pensando que el ejecutable alcanza. El sufijo tampoco prueba que
-/// el portal de verdad siga vivo: un fd abierto mantiene el inodo desenlazado
-/// ejecutable aun después de que el portal salga, así que esta forma puede
-/// aparecer sin él. Por eso sólo el nombre ata.
+/// Este factor es falsificable por un proceso del mismo usuario: puede `exec` el
+/// binario real del portal con `LD_PRELOAD`, y el sufijo ` (deleted)` lo puede
+/// presentar cualquiera que ejecute el inodo desenlazado, aun con el portal ya
+/// caído (un fd abierto lo mantiene ejecutable). La condición del nombre no lo
+/// arregla. Es defensa en profundidad, no la garantía; ver «El límite a
+/// mismo-uid» en la cabecera del módulo.
 fn es_el_ejecutable(ejecutable: Option<&str>, esperado: &str) -> bool {
     let Some(ejecutable) = ejecutable else {
         return false;
@@ -153,7 +168,9 @@ pub fn es_del_portal(emisor: &str, duenia: Option<&str>) -> bool {
 ///    contesta el bus.
 /// 2. El ejecutable del pid de esa conexión tiene que ser `esperado`. Un `None`
 ///    —no se pudo leer— es un no: el nombre solo lo puede tener cualquiera que
-///    haya llegado primero, y el ejecutable es lo que no se puede fingir.
+///    haya llegado primero, y el ejecutable descarta a un impostor que ejecute
+///    otro binario. Ninguna de las dos resiste a un proceso del mismo usuario;
+///    ver «El límite a mismo-uid» en la cabecera del módulo.
 ///
 /// `esperado` es [`EJECUTABLE_DEL_PORTAL`] en producción. Va de parámetro para
 /// que las pruebas puedan recorrer el camino que acepta con un ejecutable que
@@ -675,7 +692,8 @@ mod tests {
     ///
     /// Es la decisión que separa esta puerta de la que tuvo este PR en su primera
     /// versión, donde un `None` acá dejaba pasar. Un nombre lo toma cualquiera que
-    /// llegue primero; el ejecutable no se finge. Si esto falla con el portal de
+    /// llegue primero; el ejecutable descarta a un impostor con otro binario (no a
+    /// un proceso del mismo usuario, ver «El límite a mismo-uid»). Si esto falla con el portal de
     /// verdad, el arreglo no es aflojar la puerta: es que la unidad dejó otra vez
     /// de poder leer `/proc/<pid>/exe` (ver `unit_lets_requester_be_identified`).
     #[test]

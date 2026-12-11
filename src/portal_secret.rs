@@ -42,6 +42,26 @@
 //!    sobre `org.freedesktop.secrets` alcanzaría para hablar con este backend: el
 //!    proxy de D-Bus filtra por nombre, y todos los nombres de una conexión
 //!    comparten el mismo nombre único.
+//!
+//! # El límite a mismo-uid
+//!
+//! Las dos condiciones de [`deja_pasar`] identifican al portal como el resto de
+//! VasakOS identifica a quien pide: por el ejecutable detrás del pid. Contra un
+//! proceso del **mismo usuario** —el adversario del THREAT-MODEL— eso no es
+//! robusto, y una tercera condición por la unidad de systemd tampoco lo haría:
+//! el atacante controla las tres. Puede `exec` el binario real del portal
+//! —world-executable— con `LD_PRELOAD` y presentar el ejecutable esperado; puede
+//! tomar `org.freedesktop.portal.Desktop` si el portal está caído; y puede
+//! sobrescribir `xdg-desktop-portal.service` en `~/.config/systemd/user`, que
+//! tiene precedencia sobre `/usr/lib`. Ninguna comprobación por pid cierra esto.
+//!
+//! Lo que lo contiene es AppArmor, que es lo único que de verdad bloquea en el
+//! modelo: el perfil `vasak-keyring` le niega a los AppImage —el adversario
+//! común— el socket del llavero, así que ni llegan a este backend. El residuo es
+//! un proceso no-AppImage que la persona corrió a mano. El fix robusto —el portal
+//! bajo un perfil de AppArmor propio y verificar su etiqueta por `SO_PEERSEC`, lo
+//! único que un proceso del mismo usuario no puede falsificar— va aparte:
+//! Vasak-OS/vasak-keyring#78.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -75,9 +95,10 @@ const NOMBRE_DEL_PORTAL: &str = "org.freedesktop.portal.Desktop";
 
 /// El ejecutable del portal, la otra condición de [`deja_pasar`].
 ///
-/// La ruta está en `/usr/lib`, donde escribir requiere root, así que ningún
-/// programa del usuario puede hacerse pasar por él, y `/proc/<pid>/exe` lo da
-/// el núcleo, no quien llama.
+/// La ruta está en `/usr/lib`, donde escribir requiere root, y `/proc/<pid>/exe`
+/// lo da el núcleo, no quien llama. Aun así, este factor es defensa en
+/// profundidad y no la garantía: un proceso del mismo usuario puede falsificarlo
+/// (ver [`es_el_ejecutable`]). Lo que ata es la propiedad del nombre del bus.
 ///
 /// Para poder leerlo, la unidad no puede tener un namespace de usuario propio:
 /// cualquiera de `PrivateTmp`, `ProtectSystem`, `PrivateDevices`,
@@ -95,10 +116,39 @@ pub fn es_el_portal(ejecutable: Option<&str>) -> bool {
     es_el_ejecutable(ejecutable, EJECUTABLE_DEL_PORTAL)
 }
 
-/// Si `ejecutable` es exactamente `esperado`. Igualdad y no `starts_with`: un
-/// `/usr/lib/xdg-desktop-portal-falso` no es el portal.
+/// El sufijo que el núcleo le agrega a `/proc/<pid>/exe` cuando el binario que
+/// el proceso ejecuta fue reemplazado en disco sin reiniciar el proceso: una
+/// actualización en caliente —`pacman -Syu` sin cerrar la sesión— deja al
+/// xdg-desktop-portal que sigue corriendo con su inodo sin nombre, y el núcleo
+/// lo refleja así. El proceso es el mismo y su ejecutable el mismo; sólo el
+/// inodo quedó sin enlace.
+///
+/// Sin contemplarlo, la igualdad exacta rechaza al portal **de verdad** desde
+/// que se actualiza hasta que reinicia, y toda aplicación que pida su secreto
+/// por el portal —Chrome entre ellas— se queda sin clave y pierde lo que había
+/// cifrado con la anterior. Se vio en el diario tal cual: «tiene el nombre del
+/// portal pero su ejecutable es /usr/lib/xdg-desktop-portal (deleted) y no
+/// /usr/lib/xdg-desktop-portal».
+const SUFIJO_BORRADO: &str = " (deleted)";
+
+/// Si `ejecutable` es el del portal.
+///
+/// Igualdad y no `starts_with`: un `/usr/lib/xdg-desktop-portal-falso` no es el
+/// portal. Pero el núcleo puede entregarlo con [`SUFIJO_BORRADO`] cuando el
+/// binario se actualizó en caliente, así que vale también esa forma —y sólo esa,
+/// sumada exacta—: `…-falso (deleted)` sigue afuera.
+///
+/// Este factor es falsificable por un proceso del mismo usuario: puede `exec` el
+/// binario real del portal con `LD_PRELOAD`, y el sufijo ` (deleted)` lo puede
+/// presentar cualquiera que ejecute el inodo desenlazado, aun con el portal ya
+/// caído (un fd abierto lo mantiene ejecutable). La condición del nombre no lo
+/// arregla. Es defensa en profundidad, no la garantía; ver «El límite a
+/// mismo-uid» en la cabecera del módulo.
 fn es_el_ejecutable(ejecutable: Option<&str>, esperado: &str) -> bool {
-    ejecutable == Some(esperado)
+    let Some(ejecutable) = ejecutable else {
+        return false;
+    };
+    ejecutable == esperado || ejecutable == format!("{esperado}{SUFIJO_BORRADO}")
 }
 
 /// Si la conexión que llama es la del portal.
@@ -118,7 +168,9 @@ pub fn es_del_portal(emisor: &str, duenia: Option<&str>) -> bool {
 ///    contesta el bus.
 /// 2. El ejecutable del pid de esa conexión tiene que ser `esperado`. Un `None`
 ///    —no se pudo leer— es un no: el nombre solo lo puede tener cualquiera que
-///    haya llegado primero, y el ejecutable es lo que no se puede fingir.
+///    haya llegado primero, y el ejecutable descarta a un impostor que ejecute
+///    otro binario. Ninguna de las dos resiste a un proceso del mismo usuario;
+///    ver «El límite a mismo-uid» en la cabecera del módulo.
 ///
 /// `esperado` es [`EJECUTABLE_DEL_PORTAL`] en producción. Va de parámetro para
 /// que las pruebas puedan recorrer el camino que acepta con un ejecutable que
@@ -640,7 +692,8 @@ mod tests {
     ///
     /// Es la decisión que separa esta puerta de la que tuvo este PR en su primera
     /// versión, donde un `None` acá dejaba pasar. Un nombre lo toma cualquiera que
-    /// llegue primero; el ejecutable no se finge. Si esto falla con el portal de
+    /// llegue primero; el ejecutable descarta a un impostor con otro binario (no a
+    /// un proceso del mismo usuario, ver «El límite a mismo-uid»). Si esto falla con el portal de
     /// verdad, el arreglo no es aflojar la puerta: es que la unidad dejó otra vez
     /// de poder leer `/proc/<pid>/exe` (ver `unit_lets_requester_be_identified`).
     #[test]
@@ -705,6 +758,52 @@ mod tests {
             esperado
         ));
         assert!(!deja_pasar(impostor, None, None, esperado));
+    }
+
+    /// El caso del bug: el portal se actualizó en caliente y el núcleo entrega su
+    /// ejecutable como `/usr/lib/xdg-desktop-portal (deleted)`. Sigue siendo el
+    /// portal de verdad y tiene que pasar, o Chrome pierde su clave maestra.
+    #[test]
+    fn el_portal_actualizado_en_caliente_sigue_siendo_el_portal() {
+        let borrado = "/usr/lib/xdg-desktop-portal (deleted)";
+        let portal = ":1.42";
+
+        assert!(es_el_portal(Some(borrado)));
+        assert!(deja_pasar(
+            portal,
+            Some(portal),
+            Some(borrado),
+            EJECUTABLE_DEL_PORTAL
+        ));
+    }
+
+    /// El sufijo no afloja la igualdad: un impostor con `(deleted)` sigue afuera.
+    /// Es lo que falla si el chequeo pasa a `ends_with` o `contains`.
+    #[test]
+    fn un_impostor_con_el_sufijo_borrado_no_es_el_portal() {
+        for impostor in [
+            "/usr/lib/xdg-desktop-portal-falso (deleted)",
+            "/tmp/xdg-desktop-portal (deleted)",
+            "/usr/lib/xdg-desktop-portal-gtk (deleted)",
+        ] {
+            assert!(
+                !es_el_portal(Some(impostor)),
+                "{impostor:?} no es el portal"
+            );
+        }
+    }
+
+    /// Sólo vale exactamente ` (deleted)`: ni espacio de más ni de menos.
+    #[test]
+    fn un_sufijo_que_no_es_exactamente_borrado_no_cuenta() {
+        for raro in [
+            "/usr/lib/xdg-desktop-portal (deleted) ",
+            "/usr/lib/xdg-desktop-portal(deleted)",
+            "/usr/lib/xdg-desktop-portal  (deleted)",
+            "/usr/lib/xdg-desktop-portal (deleted) (deleted)",
+        ] {
+            assert!(!es_el_portal(Some(raro)), "{raro:?} no es el portal");
+        }
     }
 
     // ── La puerta, con un bus de verdad detrás ────────────────────────

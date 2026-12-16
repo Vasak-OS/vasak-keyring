@@ -58,10 +58,44 @@
 //! Lo que lo contiene es AppArmor, que es lo único que de verdad bloquea en el
 //! modelo: el perfil `vasak-keyring` le niega a los AppImage —el adversario
 //! común— el socket del llavero, así que ni llegan a este backend. El residuo es
-//! un proceso no-AppImage que la persona corrió a mano. El fix robusto —el portal
-//! bajo un perfil de AppArmor propio y verificar su etiqueta por `SO_PEERSEC`, lo
-//! único que un proceso del mismo usuario no puede falsificar— va aparte:
-//! Vasak-OS/vasak-keyring#78.
+//! un proceso no-AppImage que la persona corrió a mano, justo en el límite «la
+//! persona que decide mal» del THREAT-MODEL.
+//!
+//! ## Por qué no se agrega una etiqueta de AppArmor (vasak-keyring#78, cerrado)
+//!
+//! Parecía que el fix robusto era correr el portal bajo un perfil de AppArmor
+//! propio y verificar su etiqueta acá por `SO_PEERSEC` / `LinuxSecurityLabel`,
+//! «lo único que un proceso del mismo usuario no puede falsificar». Se midió en
+//! una VM descartable y **no es así**; por eso #78 se cerró sin cambiar esta
+//! puerta:
+//!
+//! 1. **La etiqueta es falsificable a mismo-uid.** `aa-exec` no es `setuid`, y
+//!    asumir un perfil ya cargado es una restricción, así que el núcleo lo
+//!    permite sin privilegios a un proceso sin confinar —el residuo real—:
+//!    `aa-exec -p vasak-xdg-desktop-portal -- atacante` deja al proceso del
+//!    atacante con la etiqueta esperada. (Esto desmiente la suposición
+//!    —intuitiva— de que un mismo-uid no puede ponérsela.)
+//! 2. **El atar el perfil no limpia el entorno.** `AT_SECURE` **no** se setea
+//!    cuando un proceso sin confinar `exec` un binario con un perfil atado por
+//!    ruta —medido en `complain` y en `enforce`—. Así que
+//!    `LD_PRELOAD=evil.so /usr/lib/xdg-desktop-portal` inyecta código y, de una,
+//!    el proceso queda con la etiqueta del portal **y** su ejecutable: pasaría
+//!    cualquier AND de etiqueta con el gate de abajo. Un perfil en `complain`
+//!    —el que no rompe el portal— no cierra nada.
+//! 3. **Sólo un perfil *confinante* en `enforce` cerraría la inyección**, negando
+//!    mapear ejecutable (`m`) fuera de los directorios de sistema de root y
+//!    negándole `x` al propio binario del portal. Pero eso es confinar al portal,
+//!    con el riesgo de romperlo (ver `apparmor-borrador/README.md` en
+//!    vasak-desktop-settings), y en ese caso la verificación de la etiqueta acá
+//!    **sobra**: lo que protege es el `deny` del perfil, no un chequeo en el
+//!    llavero. El valor estaría enteramente del lado del empaquetado, no de este
+//!    código.
+//!
+//! Conclusión: las dos condiciones de [`deja_pasar`] se mantienen como el
+//! mejor esfuerzo —no son más débiles que la identificación por ejecutable que
+//! usa el resto de VasakOS— y el residuo a mismo-uid queda como límite
+//! documentado del modelo, no como un chequeo que daría falsa garantía sobre el
+//! secreto maestro.
 
 use std::collections::HashMap;
 use std::io::Write;
